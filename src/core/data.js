@@ -8,6 +8,122 @@ const MAX_TRADES = 20;
 const CHART_API = KNOWN_PATHS.chartApi;
 const BARS_PATH = KNOWN_PATHS.mainSeriesBars;
 
+function buildFindStrategySourceJS() {
+  return `
+    (function() {
+      var chart = ${CHART_API}._chartWidget;
+      var sources = chart.model().model().dataSources();
+      var best = null;
+      var bestScore = -1;
+      for (var i = 0; i < sources.length; i++) {
+        var s = sources[i];
+        if (!s) continue;
+        var meta = null;
+        try { meta = s.metaInfo ? s.metaInfo() : null; } catch (e) {}
+        var score = 0;
+        if (s.reportData) score += 8;
+        if (s.ordersData || s.tradesData) score += 6;
+        if (s.equityData) score += 4;
+        if (meta && meta.is_strategy) score += 5;
+        if (meta && meta.pine && meta.pine.isStrategy) score += 5;
+        if (meta && meta.strategy) score += 5;
+        if (score > bestScore) {
+          best = s;
+          bestScore = score;
+        }
+      }
+      return best;
+    })()
+  `;
+}
+
+function buildExtractStrategyMetricsJS(strategyExpr) {
+  return `
+    (function() {
+      var strategySource = ${strategyExpr};
+      if (!strategySource) return {metrics: {}, summary: {}, raw_report: null, raw_performance: null, filled_orders: [], error: 'No strategy found on chart. Add a strategy indicator first.'};
+      var report = null;
+      var perf = null;
+      var metrics = {};
+      var summary = {};
+      var filledOrders = [];
+
+      try {
+        if (strategySource.reportData) {
+          report = typeof strategySource.reportData === 'function' ? strategySource.reportData() : strategySource.reportData;
+          if (report && typeof report.value === 'function') report = report.value();
+        }
+      } catch (e) {
+        metrics.reportDataError = String(e);
+      }
+
+      try {
+        if (strategySource.performance) {
+          perf = typeof strategySource.performance === 'function' ? strategySource.performance() : strategySource.performance;
+          if (perf && typeof perf.value === 'function') perf = perf.value();
+        }
+      } catch (e) {
+        metrics.performanceError = String(e);
+      }
+
+      if (report && typeof report === 'object') {
+        if (Array.isArray(report.filledOrders)) filledOrders = report.filledOrders;
+        if (report.performance && typeof report.performance === 'object') perf = report.performance;
+        if (report.currency !== undefined) summary.currency = report.currency;
+        if (report.firstTradeIndex !== undefined) summary.first_trade_index = report.firstTradeIndex;
+      }
+
+      var perfAll = perf && perf.all && typeof perf.all === 'object' ? perf.all : null;
+      if (perfAll) {
+        summary.closed_trades = perfAll.totalTrades;
+        summary.total_trades = perfAll.totalTrades;
+        summary.win_trades = perfAll.numberOfWiningTrades;
+        summary.loss_trades = perfAll.numberOfLosingTrades;
+        summary.percent_profitable = perfAll.percentProfitable;
+        summary.net_profit = perfAll.netProfit;
+        summary.net_profit_percent = perfAll.netProfitPercent;
+        summary.gross_profit = perfAll.grossProfit;
+        summary.gross_loss = perfAll.grossLoss;
+        summary.open_trade_count = perfAll.totalOpenTrades;
+        summary.max_contracts_held = perfAll.maxContractsHeld;
+        summary.profit_factor = perfAll.profitFactor;
+      }
+
+      if (perf && typeof perf === 'object') {
+        if (perf.openPL !== undefined) summary.open_pl = perf.openPL;
+        if (perf.openPLPercent !== undefined) summary.open_pl_percent = perf.openPLPercent;
+        if (perf.maxStrategyDrawDown !== undefined) summary.max_drawdown = perf.maxStrategyDrawDown;
+        if (perf.maxStrategyDrawDownPercent !== undefined) summary.max_drawdown_percent = perf.maxStrategyDrawDownPercent;
+      }
+
+      if (filledOrders.length > 0) {
+        var entryCount = 0;
+        var exitCount = 0;
+        for (var i = 0; i < filledOrders.length; i++) {
+          var order = filledOrders[i];
+          if (!order || typeof order !== 'object') continue;
+          if (order.e === true) entryCount += 1;
+          else if (order.e === false) exitCount += 1;
+        }
+        summary.filled_order_count = filledOrders.length;
+        summary.entry_count = entryCount;
+        summary.exit_count = exitCount;
+      }
+
+      var mkeys = Object.keys(summary);
+      for (var k = 0; k < mkeys.length; k++) metrics[mkeys[k]] = summary[mkeys[k]];
+
+      return {
+        metrics: metrics,
+        summary: summary,
+        raw_report: report,
+        raw_performance: perf,
+        filled_orders: filledOrders
+      };
+    })()
+  `;
+}
+
 function buildGraphicsJS(collectionName, mapKey, filter) {
   return `
     (function() {
@@ -136,32 +252,24 @@ export async function getStrategyResults() {
   const results = await evaluate(`
     (function() {
       try {
-        var chart = ${CHART_API}._chartWidget;
-        var sources = chart.model().model().dataSources();
-        var strat = null;
-        for (var i = 0; i < sources.length; i++) {
-          var s = sources[i];
-          if (s.metaInfo && s.metaInfo().is_price_study === false && (s.reportData || s.performance)) { strat = s; break; }
-        }
-        if (!strat) return {metrics: {}, source: 'internal_api', error: 'No strategy found on chart. Add a strategy indicator first.'};
-        var metrics = {};
-        if (strat.reportData) {
-          var rd = typeof strat.reportData === 'function' ? strat.reportData() : strat.reportData;
-          if (rd && typeof rd === 'object') {
-            if (typeof rd.value === 'function') rd = rd.value();
-            if (rd) { var keys = Object.keys(rd); for (var k = 0; k < keys.length; k++) { var val = rd[keys[k]]; if (val !== null && val !== undefined && typeof val !== 'function') metrics[keys[k]] = val; } }
-          }
-        }
-        if (Object.keys(metrics).length === 0 && strat.performance) {
-          var perf = strat.performance();
-          if (perf && typeof perf.value === 'function') perf = perf.value();
-          if (perf && typeof perf === 'object') { var pkeys = Object.keys(perf); for (var p = 0; p < pkeys.length; p++) { var pval = perf[pkeys[p]]; if (pval !== null && pval !== undefined && typeof pval !== 'function') metrics[pkeys[p]] = pval; } }
-        }
-        return {metrics: metrics, source: 'internal_api'};
-      } catch(e) { return {metrics: {}, source: 'internal_api', error: e.message}; }
+        var strat = ${buildFindStrategySourceJS()};
+        var extracted = ${buildExtractStrategyMetricsJS('strat')};
+        extracted.source = 'internal_api';
+        return extracted;
+      } catch(e) { return {metrics: {}, summary: {}, source: 'internal_api', error: e.message}; }
     })()
   `);
-  return { success: true, metric_count: Object.keys(results?.metrics || {}).length, source: results?.source, metrics: results?.metrics || {}, error: results?.error };
+  return {
+    success: true,
+    metric_count: Object.keys(results?.metrics || {}).length,
+    source: results?.source,
+    metrics: results?.metrics || {},
+    summary: results?.summary || {},
+    raw_report: results?.raw_report || null,
+    raw_performance: results?.raw_performance || null,
+    filled_orders: results?.filled_orders || [],
+    error: results?.error,
+  };
 }
 
 export async function getTrades({ max_trades } = {}) {
@@ -169,13 +277,7 @@ export async function getTrades({ max_trades } = {}) {
   const trades = await evaluate(`
     (function() {
       try {
-        var chart = ${CHART_API}._chartWidget;
-        var sources = chart.model().model().dataSources();
-        var strat = null;
-        for (var i = 0; i < sources.length; i++) {
-          var s = sources[i];
-          if (s.metaInfo && s.metaInfo().is_price_study === false && (s.ordersData || s.reportData)) { strat = s; break; }
-        }
+        var strat = ${buildFindStrategySourceJS()};
         if (!strat) return {trades: [], source: 'internal_api', error: 'No strategy found on chart.'};
         var orders = null;
         if (strat.ordersData) { orders = typeof strat.ordersData === 'function' ? strat.ordersData() : strat.ordersData; if (orders && typeof orders.value === 'function') orders = orders.value(); }
@@ -205,13 +307,7 @@ export async function getEquity() {
   const equity = await evaluate(`
     (function() {
       try {
-        var chart = ${CHART_API}._chartWidget;
-        var sources = chart.model().model().dataSources();
-        var strat = null;
-        for (var i = 0; i < sources.length; i++) {
-          var s = sources[i];
-          if (s.metaInfo && s.metaInfo().is_price_study === false && (s.reportData || s.performance)) { strat = s; break; }
-        }
+        var strat = ${buildFindStrategySourceJS()};
         if (!strat) return {data: [], source: 'internal_api', error: 'No strategy found on chart.'};
         var data = [];
         if (strat.equityData) {
